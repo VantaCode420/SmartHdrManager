@@ -430,6 +430,15 @@ namespace SmartHdrManager
 
         public bool ReadBool() => ReadByte() != 0;
 
+        public sbyte ReadInt8() => unchecked((sbyte)ReadByte());
+
+        public short ReadInt16()
+        {
+            ushort raw = checked((ushort)ReadVarint());
+            int value = raw >> 1;
+            return (short)((raw & 1) != 0 ? ~value : value);
+        }
+
         public int ReadInt32()
         {
             uint raw = checked((uint)ReadVarint());
@@ -654,6 +663,14 @@ namespace SmartHdrManager
 
         public void WriteBool(bool value) => _buffer.Add(value ? (byte)1 : (byte)0);
 
+        public void WriteInt8(sbyte value) => _buffer.Add(unchecked((byte)value));
+
+        public void WriteInt16(short value)
+        {
+            ushort encoded = unchecked((ushort)((value << 1) ^ (value >> 15)));
+            WriteVarint(encoded);
+        }
+
         public void WriteBytes(byte[] value) => _buffer.AddRange(value);
 
         public void WriteUInt64(ulong value) => WriteVarint(value);
@@ -708,6 +725,10 @@ namespace SmartHdrManager
             }
 
             public void Bool(ushort id, bool value) => Field(id, BondType.Bool, w => w.WriteBool(value));
+
+            public void Int8(ushort id, sbyte value) => Field(id, BondType.Int8, w => w.WriteInt8(value));
+
+            public void Int16(ushort id, short value) => Field(id, BondType.Int16, w => w.WriteInt16(value));
 
             public void Int32(ushort id, int value) => Field(id, BondType.Int32, w => w.WriteInt32(value));
 

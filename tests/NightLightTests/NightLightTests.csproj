@@ -10,8 +10,9 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- The Night Light state codec and restore policy have no Windows dependency, so the tests run anywhere -->
+    <!-- The Night Light codecs and restore policy have no Windows dependency, so the tests run anywhere -->
     <Compile Include="..\..\NightLightFormat.cs" Link="NightLightFormat.cs" />
+    <Compile Include="..\..\NightLightSettingsFormat.cs" Link="NightLightSettingsFormat.cs" />
     <Compile Include="..\..\NightLightPolicy.cs" Link="NightLightPolicy.cs" />
   </ItemGroup>
 

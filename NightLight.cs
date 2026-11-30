@@ -17,12 +17,14 @@ namespace SmartHdrManager
     }
 
     /// <summary>
-    /// Reads and changes the on/off state of Windows Night Light.
+    /// Reads and changes the on/off state of Windows Night Light, and temporarily changes its strength
+    /// while HDR is on.
     ///
-    /// Only the state value is touched. The separate settings value (strength, schedule, preview) is
-    /// never read or written, so the user's 20 % strength and their schedule stay exactly as they are.
-    /// The registry format is undocumented; <see cref="NightLightFormat"/> rejects anything it does not
-    /// understand, so an unknown Windows build is left alone instead of being corrupted.
+    /// The state value is only on/off. The separate settings value holds strength, schedule and preview;
+    /// the slider changes only the color temperature, keeps every other field (including unknown ones)
+    /// and the original settings are restored when HDR ends. The registry format is undocumented;
+    /// <see cref="NightLightFormat"/> and <see cref="NightLightSettingsFormat"/> reject anything they do
+    /// not understand, so an unknown Windows build is left alone instead of being corrupted.
     ///
     /// All writes are serialized. No administrator rights are needed (HKCU).
     /// </summary>
@@ -33,11 +35,22 @@ namespace SmartHdrManager
             @"default$windows.data.bluelightreduction.bluelightreductionstate\" +
             @"windows.data.bluelightreduction.bluelightreductionstate";
 
+        private const string SettingsKeyPath =
+            @"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\" +
+            @"default$windows.data.bluelightreduction.settings\" +
+            @"windows.data.bluelightreduction.settings";
+
+        private const string SettingsCloudKeyPath =
+            @"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Cloud\" +
+            @"default$windows.data.bluelightreduction.settings\" +
+            @"windows.data.bluelightreduction.settings";
+
         private const string ValueName = "Data";
         private const ulong TimestampStepSeconds = 2;
 
         private static readonly object Gate = new();
         private static ulong _highestWrittenModified;
+        private static ulong _highestSettingsModified;
 
         /// <summary>Reads the current Night Light state. Does not write anything.</summary>
         internal static bool TryRead(out NightLightState? state, out string error)
@@ -146,6 +159,278 @@ namespace SmartHdrManager
                 message = string.Empty;
                 return true;
             }
+        }
+
+        /// <summary>Reads the Night Light settings (strength, schedule, preview). Does not write.</summary>
+        internal static bool TryReadSettings(out NightLightSettings? settings, out string error)
+        {
+            lock (Gate) return TryReadSettingsLocked(out settings, out _, out error);
+        }
+
+        /// <summary>
+        /// Temporarily sets the Night Light strength (0–100 %) while HDR is on. The caller keeps
+        /// <paramref name="previous"/> to restore the original settings. Preview is always cleared.
+        /// </summary>
+        internal static bool TrySetStrength(int percent, out bool changed, out NightLightSettings? previous,
+                                            out ulong appliedModified, out string error)
+        {
+            lock (Gate)
+            {
+                changed = false;
+                previous = null;
+                appliedModified = 0;
+                if (!TryReadSettingsLocked(out NightLightSettings? current, out ulong cloudTimestamp, out error))
+                    return false;
+                previous = current;
+
+                int kelvin = KelvinFromPercent(percent);
+                if (current!.EffectiveColorTemperature == kelvin && !current.Previewing)
+                {
+                    appliedModified = current.ModifiedUnixSeconds;
+                    error = string.Empty;
+                    return true;
+                }
+
+                ulong modified = NextSettingsModified(current.ModifiedUnixSeconds, cloudTimestamp);
+                NightLightSettings updated = current
+                    .WithColorTemperature(kelvin)
+                    .WithPreviewing(false)
+                    .WithModified(modified);
+
+                if (!TryReadSettingsLocked(out NightLightSettings? latest, out _, out error)) return false;
+                if (latest == null || !SameRawSettings(current, latest))
+                {
+                    error = "Windows Night Light settings changed while the app was preparing the strength; nothing was written.";
+                    return false;
+                }
+
+                if (!WriteSettingsLocked(updated, out error)) return false;
+                _highestSettingsModified = modified;
+                appliedModified = modified;
+                changed = true;
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Restores the original Night Light settings unless Windows or the user wrote newer settings
+        /// while HDR was on. Preview is always cleared.
+        /// </summary>
+        internal static bool TryRestoreSettings(NightLightSettings original, ulong appliedModified,
+                                                out bool restored, out string message)
+        {
+            lock (Gate)
+            {
+                restored = false;
+                if (!TryReadSettingsLocked(out NightLightSettings? current, out ulong cloudTimestamp, out string readError))
+                {
+                    message = readError;
+                    return false;
+                }
+
+                if (NightLightPolicy.ShouldSkipSettingsRestore(current!, appliedModified, out message))
+                    return true;
+
+                ulong modified = NextSettingsModified(current!.ModifiedUnixSeconds, cloudTimestamp);
+                NightLightSettings target = original
+                    .WithPreviewing(false)
+                    .WithModified(modified);
+
+                if (!TryReadSettingsLocked(out NightLightSettings? latest, out _, out string latestError))
+                {
+                    message = latestError;
+                    return false;
+                }
+                if (latest == null || !SameRawSettings(current, latest))
+                {
+                    message = "Night light settings changed while the app was restoring them – left as they are.";
+                    return true;
+                }
+
+                if (!WriteSettingsLocked(target, out string writeError))
+                {
+                    message = writeError;
+                    return false;
+                }
+
+                _highestSettingsModified = modified;
+                restored = true;
+                message = string.Empty;
+                return true;
+            }
+        }
+
+        internal static int KelvinFromPercent(int percent) => NightLightStrength.KelvinFromPercent(percent);
+
+        internal static int PercentFromKelvin(int kelvin) => NightLightStrength.PercentFromKelvin(kelvin);
+
+        private static bool TryReadSettingsLocked(out NightLightSettings? settings, out ulong cloudTimestamp,
+                                                  out string error)
+        {
+            settings = null;
+            cloudTimestamp = 0;
+            try
+            {
+                using RegistryKey? key = Registry.CurrentUser.OpenSubKey(SettingsKeyPath, writable: false);
+                if (key == null)
+                {
+                    error = "Windows Night Light settings are not available on this PC.";
+                    return false;
+                }
+
+                object? value = key.GetValue(ValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                if (value is not byte[] data)
+                {
+                    error = "Windows Night Light has no readable settings value on this PC.";
+                    return false;
+                }
+
+                if (!NightLightSettingsFormat.TryDecode(data, out NightLightSettings? decoded, out string decodeError))
+                {
+                    error = "Windows Night Light settings use an unsupported format: " + decodeError;
+                    return false;
+                }
+
+                decoded!.RawBytes = data;
+                if (!RoundTripsExactly(decoded))
+                {
+                    error = "Windows Night Light settings use a layout this app cannot reproduce exactly, so they were left untouched.";
+                    return false;
+                }
+
+                TryReadCloudTimestampLocked(out cloudTimestamp);
+                settings = decoded;
+                error = string.Empty;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = "Windows Night Light settings could not be read: " + ex.Message;
+                return false;
+            }
+        }
+
+        private static bool TryReadCloudTimestampLocked(out ulong timestamp)
+        {
+            timestamp = 0;
+            try
+            {
+                using RegistryKey? key = Registry.CurrentUser.OpenSubKey(SettingsCloudKeyPath, writable: false);
+                if (key == null) return false;
+                if (key.GetValue(ValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is not byte[] data)
+                    return false;
+
+                var reader = new CompactBinaryReader(data);
+                reader.ReadMarshaledHeader();
+                ulong? found = null;
+                var ignored = new UnknownFields();
+                reader.ReadFields((r, id, type) =>
+                {
+                    if (id == 1)
+                    {
+                        if (type != BondType.UInt64) throw new NightLightFormatException("The Night Light Cloud timestamp has an unexpected type.");
+                        found = r.ReadUInt64();
+                    }
+                    else
+                    {
+                        ignored.Capture(r, id, type);
+                    }
+                });
+                reader.ExpectEnd();
+                if (found == null) return false;
+                timestamp = found.Value;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool WriteSettingsLocked(NightLightSettings settings, out string error)
+        {
+            byte[] bytes;
+            try
+            {
+                bytes = settings.Encode();
+            }
+            catch (Exception ex)
+            {
+                error = "Windows Night Light settings could not be encoded: " + ex.Message;
+                return false;
+            }
+
+            if (!NightLightSettingsFormat.TryDecode(bytes, out NightLightSettings? verify, out string verifyError) ||
+                verify == null || !SameSettings(settings, verify))
+            {
+                error = "Windows Night Light settings were not changed because the new value did not round-trip safely" +
+                        (verifyError.Length > 0 ? ": " + verifyError : ".");
+                return false;
+            }
+
+            try
+            {
+                using RegistryKey? key = Registry.CurrentUser.OpenSubKey(SettingsKeyPath, writable: true);
+                if (key == null)
+                {
+                    error = "Windows Night Light settings cannot be changed (the registry key could not be opened).";
+                    return false;
+                }
+
+                key.SetValue(ValueName, bytes, RegistryValueKind.Binary);
+                error = string.Empty;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = "Windows Night Light settings could not be changed: " + ex.Message;
+                return false;
+            }
+        }
+
+        private static bool RoundTripsExactly(NightLightSettings settings)
+        {
+            if (settings.RawBytes.Length == 0) return false;
+            try
+            {
+                return settings.Encode().AsSpan().SequenceEqual(settings.RawBytes);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool SameRawSettings(NightLightSettings a, NightLightSettings b) =>
+            a.RawBytes.Length > 0 && a.RawBytes.AsSpan().SequenceEqual(b.RawBytes);
+
+        private static bool SameSettings(NightLightSettings a, NightLightSettings b) =>
+            a.ScheduleEnabled == b.ScheduleEnabled &&
+            a.OnSunSchedule == b.OnSunSchedule &&
+            a.ColorTemperature == b.ColorTemperature &&
+            a.Previewing == b.Previewing &&
+            a.ModifiedUnixSeconds == b.ModifiedUnixSeconds &&
+            SameBlock(a.SetHoursStart, b.SetHoursStart) &&
+            SameBlock(a.SetHoursEnd, b.SetHoursEnd) &&
+            SameBlock(a.Sunset, b.Sunset) &&
+            SameBlock(a.Sunrise, b.Sunrise) &&
+            SameFields(a.OuterUnknown, b.OuterUnknown) &&
+            SameFields(a.ContainerUnknown, b.ContainerUnknown) &&
+            SameFields(a.WrapperUnknown, b.WrapperUnknown) &&
+            SameFields(a.SettingsUnknown, b.SettingsUnknown);
+
+        private static bool SameBlock(NightLightTimeBlock? a, NightLightTimeBlock? b)
+        {
+            if (a == null || b == null) return a == b;
+            return a.Hour == b.Hour && a.Minute == b.Minute && SameFields(a.Unknown, b.Unknown);
+        }
+
+        private static ulong NextSettingsModified(ulong stored, ulong cloudTimestamp)
+        {
+            ulong now = unchecked((ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            ulong next = Math.Max(now, AddStep(stored));
+            next = Math.Max(next, AddStep(cloudTimestamp));
+            return Math.Max(next, AddStep(_highestSettingsModified));
         }
 
         private static bool TryReadLocked(out NightLightState? state, out string error)

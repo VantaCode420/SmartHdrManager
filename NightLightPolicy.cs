@@ -40,5 +40,19 @@ namespace SmartHdrManager
             message = string.Empty;
             return false;
         }
+
+        /// <summary>True when the settings value was changed by the user or Windows after our write.</summary>
+        internal static bool ShouldSkipSettingsRestore(NightLightSettings current, ulong appliedModified,
+                                                       out string message)
+        {
+            if (current.ModifiedUnixSeconds > appliedModified)
+            {
+                message = "Night light settings were changed while HDR was on – left as they are.";
+                return true;
+            }
+
+            message = string.Empty;
+            return false;
+        }
     }
 }

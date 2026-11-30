@@ -54,6 +54,41 @@ internal static class NightLightTests
         "43420100 D00A02 C61487AD99DAE698E9EE01 00 " +
         "00 00 00");
 
+    private static readonly byte[] SettingsSetHours = Hex(
+        "43420100 0A020100 2A 06ECA0F4BE06 2A 2B0E26 " +
+        "43420100 0201 C20A00 CA140E012E0F00 CA1E00 CF28CC2B CA320E132E1700 CA3C0E072E0C00 00 " +
+        "00 00 00");
+
+    private static readonly byte[] SettingsLive = Hex(
+        "43420100 0A020100 2A 06EFD487D606 2A 2B0E21 " +
+        "43420100 CA140E1500 CA1E0E0700 CF28C435 CA320E132E1100 CA3C0E062E2600 00 " +
+        "00 00 00");
+
+    private static readonly byte[] SettingsPreviewing = Hex(
+        "43420100 0A020100 2A 06ECA0F4BE06 2A 2B0E29 " +
+        "43420100 0201 C20A00 CA140E012E0F00 CA1E00 CF28CC2B CA320E132E1700 CA3C0E072E0C00 C24601 00 " +
+        "00 00 00");
+
+    private static readonly byte[] SettingsWithoutTemperature = Hex(
+        "43420100 0A020100 2A 06E8DAFBF905 2A 2B0E15 " +
+        "43420100 CA140E1500 CA1E0E0700 CA3200 CA3C00 00 " +
+        "00 00 00");
+
+    private static readonly byte[] SettingsWithUnknownFields = Hex(
+        "43420100 0A020100 2A 06ECA0F4BE06 2A 0605 2B0E29 " +
+        "43420100 0201 C20A00 CA140E012E0F00 CA1E00 CF28CC2B D02D0A CA320E132E1700 CA3C0E072E0C00 00 " +
+        "00 4201 00 4607 00");
+
+    private static readonly byte[] SettingsWithUnknownFields3400 = Hex(
+        "43420100 0A020100 2A 06ECA0F4BE06 2A 0605 2B0E29 " +
+        "43420100 0201 C20A00 CA140E012E0F00 CA1E00 CF289035 D02D0A CA320E132E1700 CA3C0E072E0C00 00 " +
+        "00 4201 00 4607 00");
+
+    private static readonly byte[] SettingsUserLive = Hex(
+        "43420100 0A020100 2A 0686D5B6D806 2A 2B0E23 " +
+        "43420100 0201 CA140E1500 CA1E0E0700 CF288238 CA320E112E2500 CA3C0E082E0800 00 " +
+        "00 00 00");
+
     private static int _passed, _failed;
 
     private static int Main()
@@ -66,6 +101,12 @@ internal static class NightLightTests
         RejectsMalformed();
         DoesNotMutate();
         RestorePolicyTests();
+        SettingsRoundTrips();
+        SettingsValues();
+        SettingsColorTemperature();
+        SettingsUnknownFields();
+        StrengthMapping();
+        SettingsRestorePolicyTests();
 
         Console.WriteLine($"{_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
@@ -203,6 +244,119 @@ internal static class NightLightTests
         Check(NightLightPolicy.ShouldSkipRestore(on, off, expectedCurrentEnabled: false,
             appliedModified: 102, out string unexpectedMessage), "state matching neither side: skip restore");
         Check(unexpectedMessage.Length > 0, "state matching neither side: message explains why");
+    }
+
+    private static void SettingsRoundTrips()
+    {
+        var fixtures = new (string Name, byte[] Data)[]
+        {
+            ("settings set hours", SettingsSetHours),
+            ("settings live", SettingsLive),
+            ("settings previewing", SettingsPreviewing),
+            ("settings without temperature", SettingsWithoutTemperature),
+            ("settings unknown fields", SettingsWithUnknownFields),
+            ("settings user live", SettingsUserLive)
+        };
+
+        foreach (var (name, data) in fixtures)
+        {
+            Check(NightLightSettingsFormat.TryDecode(data, out NightLightSettings? settings, out string error),
+                $"decode {name}" + (error.Length > 0 ? $" ({error})" : ""));
+            Check(settings != null && Same(settings.Encode(), data), $"round-trip {name} byte-for-byte");
+        }
+    }
+
+    private static void SettingsValues()
+    {
+        NightLightSettings setHours = DecodeSettings(SettingsSetHours);
+        Check(setHours.ScheduleEnabled && !setHours.OnSunSchedule, "settings set hours: schedule fields");
+        Check(setHours.SetHoursStart?.Hour == 1 && setHours.SetHoursStart?.Minute == 15 &&
+              setHours.SetHoursEnd?.Hour == 0 && setHours.SetHoursEnd?.Minute == 0,
+              "settings set hours: start 01:15, end 00:00");
+        Check(setHours.ColorTemperature == 2790, "settings set hours: 2790 K");
+        Check(setHours.Sunset?.Hour == 19 && setHours.Sunset?.Minute == 23 &&
+              setHours.Sunrise?.Hour == 7 && setHours.Sunrise?.Minute == 12,
+              "settings set hours: sunset 19:23, sunrise 07:12");
+
+        NightLightSettings live = DecodeSettings(SettingsLive);
+        Check(!live.ScheduleEnabled && live.OnSunSchedule, "settings live: schedule off, sunset type kept");
+        Check(live.SetHoursStart?.Hour == 21 && live.SetHoursEnd?.Hour == 7, "settings live: 21:00–07:00");
+
+        NightLightSettings preview = DecodeSettings(SettingsPreviewing);
+        Check(preview.Previewing, "settings previewing: preview flag");
+
+        NightLightSettings withoutTemperature = DecodeSettings(SettingsWithoutTemperature);
+        Check(withoutTemperature.ColorTemperature == null && withoutTemperature.EffectiveColorTemperature == 6500,
+            "settings without temperature: defaults to 6500 K");
+
+        NightLightSettings userLive = DecodeSettings(SettingsUserLive);
+        Check(userLive.ColorTemperature == 3585 && userLive.EffectiveColorTemperature == 3585,
+            "settings user live: 3585 K");
+        Check(userLive.ScheduledStart() == (21, 0) && userLive.ScheduledEnd() == (7, 0),
+            "settings user live: 21:00–07:00");
+
+        Check(!NightLightSettingsFormat.TryDecode(StatusAsBool, out _, out _),
+            "settings decoder rejects a state value");
+    }
+
+    private static void SettingsColorTemperature()
+    {
+        NightLightSettings settings = DecodeSettings(SettingsSetHours);
+        NightLightSettings changed = settings.WithColorTemperature(3400);
+        byte[] encoded = changed.Encode();
+        Check(NightLightSettingsFormat.TryDecode(encoded, out NightLightSettings? decoded, out _) &&
+              decoded!.ColorTemperature == 3400, "settings: 3400 K is written and read back");
+        Check(decoded!.ScheduleEnabled == settings.ScheduleEnabled &&
+              decoded.OnSunSchedule == settings.OnSunSchedule &&
+              decoded.SetHoursStart?.Hour == settings.SetHoursStart?.Hour &&
+              decoded.SetHoursStart?.Minute == settings.SetHoursStart?.Minute &&
+              decoded.SetHoursEnd?.Hour == settings.SetHoursEnd?.Hour &&
+              decoded.SetHoursEnd?.Minute == settings.SetHoursEnd?.Minute &&
+              decoded.Sunset?.Hour == settings.Sunset?.Hour &&
+              decoded.Sunrise?.Hour == settings.Sunrise?.Hour,
+              "settings: changing the temperature keeps the schedule");
+    }
+
+    private static void SettingsUnknownFields()
+    {
+        NightLightSettings settings = DecodeSettings(SettingsWithUnknownFields);
+        Check(Same(settings.Encode(), SettingsWithUnknownFields), "settings unknown fields: unchanged round-trip");
+
+        NightLightSettings changed = settings.WithColorTemperature(3400);
+        Check(Same(changed.Encode(), SettingsWithUnknownFields3400),
+            "settings unknown fields: kept when the temperature changes");
+    }
+
+    private static void StrengthMapping()
+    {
+        Check(NightLightStrength.KelvinFromPercent(0) == 6500, "strength 0 % = 6500 K");
+        Check(NightLightStrength.KelvinFromPercent(100) == 1200, "strength 100 % = 1200 K");
+        Check(NightLightStrength.KelvinFromPercent(55) == 3585, "strength 55 % = 3585 K");
+        Check(NightLightStrength.PercentFromKelvin(6500) == 0, "6500 K = 0 %");
+        Check(NightLightStrength.PercentFromKelvin(1200) == 100, "1200 K = 100 %");
+        Check(NightLightStrength.PercentFromKelvin(3585) == 55, "3585 K = 55 %");
+    }
+
+    private static void SettingsRestorePolicyTests()
+    {
+        NightLightSettings current = new() { ModifiedUnixSeconds = 100 };
+        Check(!NightLightPolicy.ShouldSkipSettingsRestore(current, 100, out _),
+            "settings policy: our own write can be restored");
+        Check(!NightLightPolicy.ShouldSkipSettingsRestore(current, 120, out _),
+            "settings policy: an older value can be restored");
+
+        current.ModifiedUnixSeconds = 121;
+        Check(NightLightPolicy.ShouldSkipSettingsRestore(current, 120, out string message),
+            "settings policy: a newer value wins");
+        Check(message.Contains("settings", StringComparison.OrdinalIgnoreCase),
+            "settings policy: message explains why");
+    }
+
+    private static NightLightSettings DecodeSettings(byte[] data)
+    {
+        if (!NightLightSettingsFormat.TryDecode(data, out NightLightSettings? settings, out string error))
+            throw new InvalidOperationException(error);
+        return settings!;
     }
 
     private static NightLightState State(bool enabled, NightLightTransitionCause cause, ulong modified) =>

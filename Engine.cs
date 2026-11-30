@@ -135,6 +135,7 @@ namespace SmartHdrManager
             public readonly HashSet<string> HdrOnlyApps;    // browsers / players set to "only HDR videos"
             public readonly bool KeepDesktopSdr;            // 2.5 behaviour: also switch back HDR the app did not turn on
             public readonly string NightLightDuringHdr;     // Windows Night Light while HDR is on: Unchanged / On / Off
+            public readonly int? NightLightStrengthDuringHdr; // preferred strength 0–100 % while HDR is on
             public readonly bool AlwaysHdr;                 // Always-HDR mode on (and possible on this Windows)
             public readonly int ShadowLift;                 // Always-HDR: shadow lift of the SDR correction, 0–100 %
             public readonly long CreativeHoldMs;            // SDR stays this long after a creative app leaves the front
@@ -195,6 +196,9 @@ namespace SmartHdrManager
                 }
                 KeepDesktopSdr = c.KeepDesktopSdr;
                 NightLightDuringHdr = NightLightModes.Normalize(c.NightLightDuringHdr);
+                NightLightStrengthDuringHdr = c.NightLightStrengthDuringHdr is int strength
+                    ? Math.Clamp(strength, 0, 100)
+                    : null;
                 AlwaysHdr = c.AlwaysHdrMode && AlwaysHdrSupported;
                 ShadowLift = Math.Clamp(c.AlwaysHdrShadowLift, 0, 100);
                 CreativeUntilClosed = c.CreativeSdrHoldSeconds < 0;
@@ -307,14 +311,24 @@ namespace SmartHdrManager
             public ulong AppliedModified;              // CloudStore timestamp of the value the app wrote
         }
 
+        private sealed class NightLightSettingsHold
+        {
+            public NightLightSettings Original = null!; // settings before the app changed the strength
+            public ulong AppliedModified;               // CloudStore timestamp of the settings value the app wrote
+        }
+
         private NightLightHold? _nightLightHold;
+        private NightLightSettingsHold? _nightLightSettingsHold;
         private long _nextNightLightCheckMs;           // when to notice a user/schedule change while holding
         private long _nextNightLightApplyRetryMs;      // after a failed read/write, do not hammer the registry
         private long _nextNightLightRestoreRetryMs;    // after a failed restore, keep the hold and retry later
+        private long _nextNightLightSettingsApplyRetryMs;
+        private long _nextNightLightSettingsRestoreRetryMs;
         private bool _nightLightUnavailableLogged;
         private bool _nightLightUnusableLogged;
         private string _nightLightLastMode = NightLightModes.Unchanged;
         private bool _nightLightCheckedForHdr;         // one evaluation per HDR session / setting change
+        private bool _nightLightSettingsCheckedForHdr; // strength applied once per HDR session
         private bool _nightLightReleasedForHdr;        // you or the schedule changed it: leave it alone until HDR ends
 
         // manual override (written from any thread, read by the engine thread)
@@ -1203,6 +1217,7 @@ namespace SmartHdrManager
             try { finished = _thread == null || _thread.Join(2000); } catch { }
             if (finished)   // never while the engine thread might still switch
             {
+                RestoreNightLightSettings("app exit");
                 RestoreNightLight("app exit");
                 if (_alwaysActive) ExitAlwaysHdr();
                 else RestoreSdrOnExit();
@@ -1437,7 +1452,7 @@ namespace SmartHdrManager
             {
                 HdrOn = _hdrAny,
                 Paused = Paused,
-                NightLightHeld = _nightLightHold != null,
+                NightLightHeld = _nightLightHold != null || _nightLightSettingsHold != null,
                 AlwaysHdr = _alwaysActive,
                 AlwaysRealHdr = _alwaysActive && _alwaysRealHdrOn,
                 AlwaysSdrFor = _alwaysActive && _alwaysRealSdr ? _alwaysSdrFor : null,
@@ -2913,20 +2928,62 @@ namespace SmartHdrManager
             {
                 _nightLightLastMode = mode;
                 _nightLightCheckedForHdr = false;
+                _nightLightSettingsCheckedForHdr = false;
                 _nightLightReleasedForHdr = false;
+                _nextNightLightSettingsApplyRetryMs = 0;
             }
 
             if (!hdrOn || mode == NightLightModes.Unchanged)
             {
                 _nightLightCheckedForHdr = false;
+                _nightLightSettingsCheckedForHdr = false;
                 _nightLightReleasedForHdr = false;
-                _nextNightLightApplyRetryMs = 0;   // a new HDR session may try immediately
+                _nextNightLightApplyRetryMs = 0;
+                _nextNightLightSettingsApplyRetryMs = 0;
+                if (_nightLightSettingsHold != null && now >= _nextNightLightSettingsRestoreRetryMs)
+                    RestoreNightLightSettings(!hdrOn ? "HDR off" : "setting changed");
                 if (_nightLightHold != null && now >= _nextNightLightRestoreRetryMs)
                     RestoreNightLight(!hdrOn ? "HDR off" : "setting changed");
                 return;
             }
 
+            if (mode != NightLightModes.On)
+            {
+                // Settings are only changed in On mode; go back to the user's value when switching away.
+                _nightLightSettingsCheckedForHdr = false;
+                _nextNightLightSettingsApplyRetryMs = 0;
+                if (_nightLightSettingsHold != null && now >= _nextNightLightSettingsRestoreRetryMs)
+                    RestoreNightLightSettings("setting changed");
+            }
+
             bool desired = mode == NightLightModes.On;
+
+            // Apply the preferred strength once per HDR session, also when the on/off state was already on.
+            if (mode == NightLightModes.On && !Paused && !_nightLightSettingsCheckedForHdr &&
+                _nightLightSettingsHold == null && now >= _nextNightLightSettingsApplyRetryMs)
+            {
+                _nightLightSettingsCheckedForHdr = true;
+                int? strength = s.NightLightStrengthDuringHdr;
+                if (strength.HasValue)
+                {
+                    if (!NightLightController.TrySetStrength(strength.Value, out bool strengthChanged,
+                            out NightLightSettings? previousSettings, out ulong settingsModified, out string strengthError))
+                    {
+                        _nightLightSettingsCheckedForHdr = false;
+                        _nextNightLightSettingsApplyRetryMs = now + 60_000;
+                        Log("ERROR", $"Night light strength could not be applied: {strengthError}");
+                    }
+                    else if (strengthChanged && previousSettings != null)
+                    {
+                        _nightLightSettingsHold = new NightLightSettingsHold
+                        {
+                            Original = previousSettings,
+                            AppliedModified = settingsModified
+                        };
+                        Log("NIGHT", $"Night light strength {strength.Value} % while HDR is on (temporary).");
+                    }
+                }
+            }
 
             // Already changed by us: follow setting changes and notice a manual/scheduled change.
             if (_nightLightHold != null)
@@ -3045,15 +3102,91 @@ namespace SmartHdrManager
             _nightLightHold = null;
             _nextNightLightRestoreRetryMs = 0;
             if (restored)
-                Log("NIGHT", $"Night light back {(hold.Original.Enabled ? "on" : "off")} ({reason}). " +
-                             "Strength and schedule left untouched.");
+                Log("NIGHT", $"Night light back {(hold.Original.Enabled ? "on" : "off")} ({reason}).");
             else if (message.Length > 0)
                 Log("NIGHT", message);
             return true;
         }
 
+        /// <summary>Puts the saved Night Light strength back. Keeps the hold for a later retry if a write fails.</summary>
+        private bool RestoreNightLightSettings(string reason)
+        {
+            NightLightSettingsHold? hold = _nightLightSettingsHold;
+            if (hold == null) return true;
+
+            if (!NightLightController.TryRestoreSettings(hold.Original, hold.AppliedModified,
+                    out bool restored, out string message))
+            {
+                _nextNightLightSettingsRestoreRetryMs = Now + 60_000;
+                Log("ERROR", $"Night light strength could not be restored: {message}");
+                return false;
+            }
+
+            _nightLightSettingsHold = null;
+            _nextNightLightSettingsRestoreRetryMs = 0;
+            if (restored)
+                Log("NIGHT", $"Night light strength restored to the previous value ({reason}).");
+            else if (message.Length > 0)
+                Log("NIGHT", message);
+            return true;
+        }
+
+        /// <summary>Settings › Night light slider: save the preferred strength and apply it during HDR.</summary>
+        public void SetNightLightStrength(int percent) => Post(() => ApplyNightLightStrength(percent));
+
+        private void ApplyNightLightStrength(int percent)
+        {
+            percent = Math.Clamp(percent, 0, 100);
+            lock (Sync)
+            {
+                Config.NightLightStrengthDuringHdr = percent;
+                InvalidateSnapshot();
+                Save();
+            }
+
+            var s = GetSnapshot();
+            bool hdrOn = _alwaysActive ? _alwaysRealHdrOn : _hdrAny;
+            if (!hdrOn || s.NightLightDuringHdr != NightLightModes.On)
+            {
+                Log("NIGHT", $"Night light strength {percent} % saved for the next HDR session.");
+                return;
+            }
+
+            if (!NightLightController.TrySetStrength(percent, out bool changed, out NightLightSettings? previous,
+                    out ulong appliedModified, out string error))
+            {
+                Log("ERROR", $"Night light strength could not be set: {error}");
+                return;
+            }
+
+            _nightLightSettingsCheckedForHdr = true;
+            _nextNightLightSettingsApplyRetryMs = 0;
+            if (_nightLightSettingsHold == null)
+            {
+                if (changed && previous != null)
+                {
+                    _nightLightSettingsHold = new NightLightSettingsHold
+                    {
+                        Original = previous,
+                        AppliedModified = appliedModified
+                    };
+                    Log("NIGHT", $"Night light strength {percent} % while HDR is on (temporary).");
+                }
+            }
+            else
+            {
+                _nightLightSettingsHold.AppliedModified = appliedModified;
+                if (changed)
+                    Log("NIGHT", $"Night light strength {percent} % while HDR is on (temporary).");
+            }
+        }
+
         /// <summary>Settings › Night light › Restore now: undo a change without waiting for HDR to end.</summary>
-        public void RestoreNightLightNow() => Post(() => RestoreNightLight("restore requested"));
+        public void RestoreNightLightNow() => Post(() =>
+        {
+            RestoreNightLight("restore requested");
+            RestoreNightLightSettings("restore requested");
+        });
 
         // ------------------------------------------------------------------
         // Switching HDR / SDR (engine thread only)
@@ -4049,6 +4182,8 @@ namespace SmartHdrManager
                 if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value > 0) quick[kv.Key.Trim().ToLowerInvariant()] = Math.Min(kv.Value, 99);
             c.QuickExitCounts = quick;
             c.NightLightDuringHdr = NightLightModes.Normalize(c.NightLightDuringHdr);
+            if (c.NightLightStrengthDuringHdr is int strength)
+                c.NightLightStrengthDuringHdr = Math.Clamp(strength, 0, 100);
             return c;
         }
 

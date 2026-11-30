@@ -1001,6 +1001,201 @@ namespace SmartHdrManager
         }
     }
 
+    /// <summary>Windows 11 style slider used for the Night Light strength.</summary>
+    public sealed class ModernSlider : Control
+    {
+        private int _minimum;
+        private int _maximum = 100;
+        private int _value = 50;
+        private int _step = 5;
+        private bool _dragging;
+        private bool _hover;
+
+        public event EventHandler? ValueChanged;
+        public event EventHandler? ValueCommitted;
+
+        public ModernSlider()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.StandardDoubleClick, false);
+            Size = new Size(240, 28);
+            Font = Theme.Body;
+            TabStop = true;
+            Cursor = Cursors.Hand;
+        }
+
+        [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+        public int Minimum
+        {
+            get => _minimum;
+            set { _minimum = value; Value = _value; Invalidate(); }
+        }
+
+        [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+        public int Maximum
+        {
+            get => _maximum;
+            set { _maximum = Math.Max(value, _minimum); Value = _value; Invalidate(); }
+        }
+
+        [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+        public int Step
+        {
+            get => _step;
+            set { _step = Math.Max(1, value); Value = _value; Invalidate(); }
+        }
+
+        [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+        public int Value
+        {
+            get => _value;
+            set
+            {
+                int snapped = Snap(value);
+                if (snapped == _value) return;
+                _value = snapped;
+                Invalidate();
+                ValueChanged?.Invoke(this, EventArgs.Empty);
+            }
+        }
+
+        private int Snap(int value)
+        {
+            int clamped = Math.Clamp(value, _minimum, _maximum);
+            if (_step <= 1) return clamped;
+            int snapped = (int)Math.Round(clamped / (double)_step, MidpointRounding.AwayFromZero) * _step;
+            return Math.Clamp(snapped, _minimum, _maximum);
+        }
+
+        private RectangleF TrackRect
+        {
+            get
+            {
+                float pad = Math.Max(8f, Height / 2f);
+                float top = Height / 2f - 3f;
+                return new RectangleF(pad, top, Math.Max(0f, Width - pad * 2f), 6f);
+            }
+        }
+
+        private void SetFromX(int x)
+        {
+            RectangleF track = TrackRect;
+            if (track.Width <= 0) return;
+            float t = Math.Clamp((x - track.X) / track.Width, 0f, 1f);
+            Value = _minimum + (int)Math.Round(t * (_maximum - _minimum));
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && Enabled)
+            {
+                Focus();
+                _dragging = true;
+                Capture = true;
+                SetFromX(e.X);
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (_dragging && Enabled) SetFromX(e.X);
+            bool hover = ClientRectangle.Contains(e.Location);
+            if (hover != _hover) { _hover = hover; Invalidate(); }
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && _dragging)
+            {
+                _dragging = false;
+                Capture = false;
+                if (Enabled) ValueCommitted?.Invoke(this, EventArgs.Empty);
+            }
+            base.OnMouseUp(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            _hover = false;
+            if (!_dragging) Cursor = Cursors.Hand;
+            Invalidate();
+            base.OnMouseLeave(e);
+        }
+
+        protected override bool IsInputKey(Keys keyData) =>
+            keyData is Keys.Left or Keys.Right or Keys.Up or Keys.Down or Keys.Home or Keys.End ||
+            base.IsInputKey(keyData);
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (!Enabled)
+            {
+                base.OnKeyDown(e);
+                return;
+            }
+
+            int next = e.KeyCode switch
+            {
+                Keys.Left or Keys.Down => _value - _step,
+                Keys.Right or Keys.Up => _value + _step,
+                Keys.Home => _minimum,
+                Keys.End => _maximum,
+                _ => _value
+            };
+            if (next != _value)
+            {
+                Value = next;
+                ValueCommitted?.Invoke(this, EventArgs.Empty);
+                e.Handled = true;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(BackColor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            RectangleF track = TrackRect;
+            float t = (_maximum - _minimum) == 0 ? 0f : (_value - _minimum) / (float)(_maximum - _minimum);
+            float thumbX = track.X + track.Width * t;
+            float thumbR = Math.Max(7f, Height / 2f - 2f);
+
+            using (var path = Theme.RoundRect(track, track.Height / 2f))
+            {
+                using var trackBrush = new SolidBrush(Enabled ? Theme.Border : Theme.Blend(Theme.Border, BackColor, 0.55f));
+                g.FillPath(trackBrush, path);
+            }
+
+            if (thumbX > track.X)
+            {
+                var filled = new RectangleF(track.X, track.Y, thumbX - track.X, track.Height);
+                using var path = Theme.RoundRect(filled, track.Height / 2f);
+                using var fillBrush = new SolidBrush(Enabled ? Theme.Accent : Theme.Blend(Theme.Accent, BackColor, 0.55f));
+                g.FillPath(fillBrush, path);
+            }
+
+            float r = _hover || _dragging ? thumbR + 1.5f : thumbR;
+            var thumb = new RectangleF(thumbX - r, Height / 2f - r, r * 2f, r * 2f);
+            using (var brush = new SolidBrush(Enabled ? Theme.Text : Theme.Muted))
+                g.FillEllipse(brush, thumb);
+
+            if (Focused && ShowFocusCues)
+            {
+                using var pen = new Pen(Color.FromArgb(120, Theme.Accent));
+                g.DrawEllipse(pen, thumb.X - 3f, thumb.Y - 3f, thumb.Width + 6f, thumb.Height + 6f);
+            }
+        }
+    }
+
     // =========================================================================
     // Games list: owner-drawn rows with an on/off switch per game
     // =========================================================================
