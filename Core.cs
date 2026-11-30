@@ -146,6 +146,11 @@ namespace SmartHdrManager
         // Off (default): the app only switches back HDR that it turned on itself; HDR turned on by you or another
         // program is left alone. On: the 2.5 behaviour – back to SDR whenever nothing in the lists needs HDR.
         public bool KeepDesktopSdr { get; set; } = false;
+
+        // While Windows HDR is on, force Windows Night Light to this state: "Unchanged" (default), "On" or "Off".
+        // Only Night Light's on/off state is changed. Its strength and schedule live in a separate value and are
+        // never touched; the previous on/off state is restored when HDR ends or the app exits.
+        public string NightLightDuringHdr { get; set; } = NightLightModes.Unchanged;
         // Automatic drive scan for newly installed games: -1 = off, 0 = at every start, N = every N days (default weekly)
         public int DriveScanIntervalDays { get; set; } = 7;
         // Look for a new version on GitHub once a week. Off by default: no internet connection unless asked for.

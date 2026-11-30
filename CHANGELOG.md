@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### New
+- **Night light with HDR.** *Settings › Night light › Night light with HDR* — *Unchanged* (default), *On* or *Off* — sets Windows Night Light while HDR is on and puts the previous on/off state back when HDR ends or the app exits. Only Night Light's on/off state is changed: the strength and the schedule are stored separately and are never touched, so they stay exactly as they were (for example 20 % with a 19:00–07:00 schedule). If you or Night Light's schedule change it while HDR is on, the app leaves the newer change alone. The value Windows uses is undocumented; if its format is not recognised, the app warns that the option is unavailable and nothing is written. A *Restore now* button puts the saved state back immediately. Logged as `NIGHT`.
+
 ## 3.0.1 – 2026-11
 
 Thanks to [la773](https://github.com/la773) for the feature requests [#13](https://github.com/VantaCode420/SmartHdrManager/issues/13) and [#14](https://github.com/VantaCode420/SmartHdrManager/issues/14).

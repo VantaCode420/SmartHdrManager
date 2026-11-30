@@ -77,10 +77,18 @@ namespace SmartHdrManager
         private SettingText? _alwaysHdrDesc;
         private Label? _backToSdrDesc;
         private SettingText? _keepDesktopDesc;
+
+        // Night light (Windows Night Light while HDR is on)
+        private readonly SegmentedTabs _nightLightMode = new() { Size = new Size(240, 34) };
+        private static readonly string[] NightLightModeNames = { NightLightModes.Unchanged, NightLightModes.On, NightLightModes.Off };
+        private readonly ModernButton _nightLightRestore = new() { Text = "Restore now", AutoSize = true };
+        private SettingText? _nightLightDesc;
+        private bool _nightLightSupported;
         private string? _lastHdrLabel;
 
         private const string BackToSdrText = "The app only switches back HDR that it turned on. HDR you turned on stays on.";
         private const string KeepDesktopText = "Also switch back HDR that you or other programs turned on.";
+        private const string NightLightDefaultText = "Unchanged: leave it alone. On/Off: set it while HDR is on. Strength and schedule are kept.";
 
         private static string AlwaysHdrDefaultText => HdrEngine.AlwaysHdrSupported
             ? "Needs a Windows HDR Calibration profile (Microsoft Store). Switch on your HDR games in the Games tab."
@@ -474,6 +482,18 @@ namespace SmartHdrManager
             _keepDesktopDesc = RowDescription(keepDesktopRow);
             Add(keepDesktopRow, 68);
 
+            // ---- Night light ----
+            Section("Night light", "Windows Night Light while HDR is on. Strength and schedule stay as they are.");
+            _nightLightMode.AddTab(NightLightModeNames[0]);
+            _nightLightMode.AddTab(NightLightModeNames[1]);
+            _nightLightMode.AddTab(NightLightModeNames[2]);
+            var nightLightRow = SettingRow("Night light with HDR", NightLightDefaultText, _nightLightMode);
+            _nightLightDesc = RowDescription(nightLightRow);
+            Add(nightLightRow, 68);
+            var restoreNightLightRow = SettingRow("Restore night light now",
+                "Puts the previous state back immediately, without waiting for HDR to end.", _nightLightRestore);
+            Add(restoreNightLightRow, 68);
+
             // ---- YouTube & browser ----
             Section("YouTube in browser", "HDR for YouTube's HDR videos – needs the browser script (Tampermonkey).");
             var guide = new ModernButton { Glyph = Theme.GlyphDocument, Text = "Installation guide", AutoSize = true };
@@ -620,6 +640,35 @@ namespace SmartHdrManager
                 _backToSdrDesc.Text = alwaysOn ? "Always-HDR: when the correction comes back after HDR content." : BackToSdrText;
         }
 
+        /// <summary>Night light row: availability, current hold and the Restore button.</summary>
+        private void UpdateNightLightControls()
+        {
+            bool held = _engine.Status.NightLightHeld;
+            _nightLightRestore.Enabled = held;
+            if (_nightLightDesc == null || _nightLightDesc.IsDisposed) return;
+
+            string text = !_nightLightSupported
+                ? "Windows Night Light is not available to the app. Open Windows Settings › Display › Night light once, or check the Log tab."
+                : held
+                    ? "Night light is changed while HDR is on. It goes back to how it was when HDR ends."
+                    : NightLightDefaultText;
+            if (_nightLightDesc.Text != text) _nightLightDesc.Text = text;
+            Color color = _nightLightSupported ? Theme.Muted : Theme.Warn;
+            if (_nightLightDesc.ForeColor != color) _nightLightDesc.ForeColor = color;
+        }
+
+        /// <summary>
+        /// Re-checks Night Light availability when the window is activated again (for example after
+        /// enabling Night Light in Windows Settings). Event-driven: no background polling.
+        /// </summary>
+        private void RefreshNightLightAvailability()
+        {
+            bool supported = NightLightController.TryRead(out _, out _);
+            if (supported == _nightLightSupported) return;
+            _nightLightSupported = supported;
+            UpdateNightLightControls();
+        }
+
         private static Label SectionDescription(string text) => new()
         {
             UseMnemonic = false,   // "&" must show as "&", not underline the next letter
@@ -720,6 +769,7 @@ namespace SmartHdrManager
         private void WireEvents()
         {
             _tabs.SelectedIndexChanged += (_, _) => ShowPage(_tabs.SelectedIndex);
+            Activated += (_, _) => RefreshNightLightAvailability();
             _pauseButton.Click += (_, _) =>
             {
                 // While a manual override is active this button ends it; otherwise it pauses/resumes automation
@@ -867,6 +917,22 @@ namespace SmartHdrManager
                     ? "Keep the desktop in SDR: on – HDR turned on by you or another program is switched back to SDR too."
                     : "Keep the desktop in SDR: off – only HDR that this app turned on is switched back.");
             };
+            _nightLightMode.SelectedIndexChanged += (_, _) =>
+            {
+                if (_loadingSettings) return;
+                string mode = NightLightModeNames[Math.Clamp(_nightLightMode.SelectedIndex, 0, NightLightModeNames.Length - 1)];
+                _engine.Update(c => c.NightLightDuringHdr = mode);
+                _engine.Log("NIGHT", mode == NightLightModes.Unchanged
+                    ? "Night light with HDR: unchanged – the app leaves Windows Night Light alone."
+                    : $"Night light with HDR: force {mode.ToLowerInvariant()} while HDR is on.");
+                UpdateNightLightControls();
+                RefreshNightLightAvailability();
+            };
+            _nightLightRestore.Click += (_, _) =>
+            {
+                _engine.RestoreNightLightNow();
+                _engine.Log("NIGHT", "Night light: restore requested.");
+            };
             _swAutoUpdate.CheckedChanged += (_, _) =>
             {
                 if (_loadingSettings) return;
@@ -963,6 +1029,7 @@ namespace SmartHdrManager
             var s = _engine.Status;
             UpdateScriptStatus();
             UpdateAlwaysHdrDescription(s.AlwaysHdr);
+            UpdateNightLightControls();
 
             // Visual state: 0 off, 1 on, 2 paused; +10 / +20 while a manual override (HDR / SDR) is active.
             // Always-HDR: the card shows whether Windows HDR is really on (corrected or HDR content), not the engine's view.
@@ -2407,6 +2474,10 @@ namespace SmartHdrManager
                 _swRefreshApps.Checked = _engine.Read(c => c.RefreshAppsAfterSdr);
                 _fallback.Value = _engine.Read(c => c.SdrFallbackDelaySeconds);
                 _swKeepDesktopSdr.Checked = _engine.Read(c => c.KeepDesktopSdr);
+                _nightLightMode.SelectedIndex = Math.Max(0,
+                    Array.IndexOf(NightLightModeNames, NightLightModes.Normalize(_engine.Read(c => c.NightLightDuringHdr))));
+                _nightLightSupported = NightLightController.TryRead(out _, out _);
+                UpdateNightLightControls();
                 _swAlwaysHdr.Checked = HdrEngine.AlwaysHdrSupported && _engine.Read(c => c.AlwaysHdrMode);
                 _swAlwaysKeepHdr.Checked = _engine.Read(c => c.AlwaysHdrKeepHdrOnExit);
                 _shadowLift.Value = _engine.Read(c => c.AlwaysHdrShadowLift);
