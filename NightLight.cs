@@ -168,10 +168,12 @@ namespace SmartHdrManager
         }
 
         /// <summary>
-        /// Temporarily sets the Night Light strength (0–100 %) while HDR is on. The caller keeps
-        /// <paramref name="previous"/> to restore the original settings. Preview is always cleared.
+        /// Temporarily sets the Night Light strength (0–100 %) while HDR is on. <paramref name="previewing"/>
+        /// keeps the stored tint visible while Windows applies it; pass false to clear the preview.
+        /// The caller keeps <paramref name="previous"/> to restore the original settings.
         /// </summary>
-        internal static bool TrySetStrength(int percent, out bool changed, out NightLightSettings? previous,
+        internal static bool TrySetStrength(int percent, bool previewing, out bool changed,
+                                            out NightLightSettings? previous,
                                             out ulong appliedModified, out string error)
         {
             lock (Gate)
@@ -184,7 +186,7 @@ namespace SmartHdrManager
                 previous = current;
 
                 int kelvin = KelvinFromPercent(percent);
-                if (current!.EffectiveColorTemperature == kelvin && !current.Previewing)
+                if (current!.EffectiveColorTemperature == kelvin && current.Previewing == previewing)
                 {
                     appliedModified = current.ModifiedUnixSeconds;
                     error = string.Empty;
@@ -194,7 +196,7 @@ namespace SmartHdrManager
                 ulong modified = NextSettingsModified(current.ModifiedUnixSeconds, cloudTimestamp);
                 NightLightSettings updated = current
                     .WithColorTemperature(kelvin)
-                    .WithPreviewing(false)
+                    .WithPreviewing(previewing)
                     .WithModified(modified);
 
                 if (!TryReadSettingsLocked(out NightLightSettings? latest, out _, out error)) return false;

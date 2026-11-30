@@ -2966,8 +2966,9 @@ namespace SmartHdrManager
                 int? strength = s.NightLightStrengthDuringHdr;
                 if (strength.HasValue)
                 {
-                    if (!NightLightController.TrySetStrength(strength.Value, out bool strengthChanged,
-                            out NightLightSettings? previousSettings, out ulong settingsModified, out string strengthError))
+                    if (!ApplyNightLightStrengthValue(strength.Value, out bool strengthChanged,
+                            out NightLightSettings? previousSettings, out ulong settingsModified,
+                            out string strengthError))
                     {
                         _nightLightSettingsCheckedForHdr = false;
                         _nextNightLightSettingsApplyRetryMs = now + 60_000;
@@ -3134,6 +3135,49 @@ namespace SmartHdrManager
         /// <summary>Settings › Night light slider: save the preferred strength and apply it during HDR.</summary>
         public void SetNightLightStrength(int percent) => Post(() => ApplyNightLightStrength(percent));
 
+        /// <summary>
+        /// Applies a strength and, while Night Light is on, briefly enables the preview flag so Windows
+        /// repaints immediately (the same trick Windows Settings uses). Preview is cleared again.
+        /// </summary>
+        private bool ApplyNightLightStrengthValue(int percent, out bool changed, out NightLightSettings? previous,
+                                                  out ulong appliedModified, out string error)
+        {
+            changed = false;
+            previous = null;
+            appliedModified = 0;
+            bool nightLightOn = NightLightController.TryRead(out NightLightState? state, out _) &&
+                                state != null && state.Enabled;
+
+            if (!NightLightController.TrySetStrength(percent, nightLightOn, out changed, out previous,
+                    out appliedModified, out error))
+                return false;
+
+            if (!nightLightOn) return true;
+
+            Thread.Sleep(60);
+            for (int attempt = 1; attempt <= 3; attempt++)
+            {
+                if (NightLightController.TrySetStrength(percent, false, out _, out _,
+                        out ulong clearedModified, out string clearError))
+                {
+                    appliedModified = clearedModified;
+                    error = string.Empty;
+                    return true;
+                }
+
+                if (attempt == 3)
+                {
+                    Log("ERROR", $"Night light preview could not be cleared: {clearError}");
+                    error = string.Empty;
+                    return true;
+                }
+                Thread.Sleep(20);
+            }
+
+            error = string.Empty;
+            return true;
+        }
+
         private void ApplyNightLightStrength(int percent)
         {
             percent = Math.Clamp(percent, 0, 100);
@@ -3152,7 +3196,7 @@ namespace SmartHdrManager
                 return;
             }
 
-            if (!NightLightController.TrySetStrength(percent, out bool changed, out NightLightSettings? previous,
+            if (!ApplyNightLightStrengthValue(percent, out bool changed, out NightLightSettings? previous,
                     out ulong appliedModified, out string error))
             {
                 Log("ERROR", $"Night light strength could not be set: {error}");
